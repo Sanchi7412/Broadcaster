@@ -1,0 +1,309 @@
+name: Automated BE Protocol Bump & Geyser Extension Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      codec_class:
+        description: "CloudburstMC BedrockCodec class name (e.g. Bedrock_v2225 or Bedrock_v2168_hotfix4)"
+        required: true
+        type: string
+      protocol_codec_version:
+        description: "org.cloudburstmc.protocol:bedrock-codec version from Geyser libs.versions.toml"
+        required: true
+        type: string
+      network_version:
+        description: "org.cloudburstmc.netty:netty-transport-nethernet version from Geyser libs.versions.toml"
+        required: true
+        type: string
+      geyser_version:
+        description: "Geyser version from Geyser gradle.properties (e.g. 2.12.1-SNAPSHOT)"
+        required: true
+        type: string
+      target_be_version:
+        description: "Target Minecraft Bedrock Edition version string (e.g. 26.66)"
+        required: true
+        type: string
+      target_protocol:
+        description: "Target Bedrock protocol integer (e.g. 2225)"
+        required: true
+        type: string
+      dry_run:
+        description: "Build and verify JAR without creating a GitHub Release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: be-auto-track-${{ github.event.inputs.target_protocol }}
+  cancel-in-progress: false
+
+jobs:
+  build-extension:
+    name: Patch & Build MCXboxBroadcastExtension
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Fork Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync Fresh Upstream Source (MCXboxBroadcast/Broadcaster)
+        id: sync_upstream
+        run: |
+          git remote add upstream https://github.com/MCXboxBroadcast/Broadcaster.git 2>/dev/null || \
+            git remote set-url upstream https://github.com/MCXboxBroadcast/Broadcaster.git
+          git fetch upstream master --tags --force
+
+          UPSTREAM_BUILD=$(git tag -l --sort=-version:refname | grep -E '^[0-9]+$' | head -n 1 || true)
+          if [ -z "$UPSTREAM_BUILD" ]; then
+            UPSTREAM_BUILD="0"
+          fi
+
+          TRACK_BRANCH="auto-be-track/proto-${{ github.event.inputs.target_protocol }}"
+          git checkout -B "$TRACK_BRANCH" upstream/master
+          UPSTREAM_COMMIT=$(git rev-parse --short HEAD)
+
+          echo "upstream_build=$UPSTREAM_BUILD" >> "$GITHUB_OUTPUT"
+          echo "upstream_commit=$UPSTREAM_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "track_branch=$TRACK_BRANCH" >> "$GITHUB_OUTPUT"
+          echo "release_tag=fork-b${UPSTREAM_BUILD}-proto${{ github.event.inputs.target_protocol }}" >> "$GITHUB_OUTPUT"
+
+          echo "[+] Synced upstream/master @ ${UPSTREAM_COMMIT} (latest upstream build #${UPSTREAM_BUILD})"
+
+      - name: Patch Bedrock Codec, Dependencies, and Geyser Extension API
+        env:
+          CODEC_CLASS: ${{ github.event.inputs.codec_class }}
+          PROTOCOL_CODEC_VERSION: ${{ github.event.inputs.protocol_codec_version }}
+          NETWORK_VERSION: ${{ github.event.inputs.network_version }}
+          GEYSER_VERSION: ${{ github.event.inputs.geyser_version }}
+          TARGET_BE_VERSION: ${{ github.event.inputs.target_be_version }}
+          TARGET_PROTOCOL: ${{ github.event.inputs.target_protocol }}
+        run: |
+          python3 - << 'PYEOF'
+          import os
+          import re
+          import sys
+
+          codec_class = os.environ["CODEC_CLASS"].strip()
+          protocol_codec_ver = os.environ["PROTOCOL_CODEC_VERSION"].strip()
+          network_ver = os.environ["NETWORK_VERSION"].strip()
+          geyser_ver = os.environ["GEYSER_VERSION"].strip()
+
+          m_pkg = re.match(r"^Bedrock_(v\d+)(?:_[A-Za-z0-9_]+)?$", codec_class)
+          if not m_pkg:
+              print(f"ERROR: Invalid codec_class format: {codec_class}", file=sys.stderr)
+              sys.exit(1)
+          codec_pkg = m_pkg.group(1)
+
+          # 1. Patch gradle/libs.versions.toml
+          toml_path = "gradle/libs.versions.toml"
+          with open(toml_path, "r", encoding="utf-8") as f:
+              toml_text = f.read()
+
+          def replace_version(text: str, key: str, new_val: str) -> str:
+              pattern = rf'^({re.escape(key)}\s*=\s*)"[^"]*"'
+              updated, count = re.subn(pattern, rf'\1"{new_val}"', text, count=1, flags=re.MULTILINE)
+              if count != 1:
+                  raise RuntimeError(f"Failed to replace {key} in {toml_path}")
+              return updated
+
+          toml_text = replace_version(toml_text, "protocol-codec", protocol_codec_ver)
+          toml_text = replace_version(toml_text, "network", network_ver)
+          toml_text = replace_version(toml_text, "geyser", geyser_ver)
+
+          with open(toml_path, "w", encoding="utf-8") as f:
+              f.write(toml_text)
+
+          # 2. Patch Constants.java
+          const_path = "core/src/main/java/com/rtm516/mcxboxbroadcast/core/Constants.java"
+          with open(const_path, "r", encoding="utf-8") as f:
+              const_text = f.read()
+
+          const_text, imp_cnt = re.subn(
+              r"import\s+org\.cloudburstmc\.protocol\.bedrock\.codec\.v\d+\.Bedrock_v\d+[A-Za-z0-9_]*;",
+              f"import org.cloudburstmc.protocol.bedrock.codec.{codec_pkg}.{codec_class};",
+              const_text,
+              count=1,
+          )
+          if imp_cnt != 1:
+              raise RuntimeError(f"Failed to replace BedrockCodec import in {const_path}")
+
+          const_text, fld_cnt = re.subn(
+              r"(public\s+static\s+final\s+BedrockCodec\s+BEDROCK_CODEC\s*=\s*)Bedrock_v\d+[A-Za-z0-9_]*\.CODEC;",
+              rf"\1{codec_class}.CODEC;",
+              const_text,
+              count=1,
+          )
+          if fld_cnt != 1:
+              raise RuntimeError(f"Failed to replace BEDROCK_CODEC assignment in {const_path}")
+
+          with open(const_path, "w", encoding="utf-8") as f:
+              f.write(const_text)
+
+          # 3. Patch bootstrap/geyser/src/main/resource-templates/extension.yml
+          ext_yml_path = "bootstrap/geyser/src/main/resource-templates/extension.yml"
+          geyser_api = re.sub(r"-SNAPSHOT$", "", geyser_ver)
+          with open(ext_yml_path, "r", encoding="utf-8") as f:
+              ext_text = f.read()
+
+          ext_text, api_cnt = re.subn(
+              r'^(api:\s*)"[^"]*"',
+              rf'\1"{geyser_api}"',
+              ext_text,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if api_cnt != 1:
+              raise RuntimeError(f"Failed to replace api version in {ext_yml_path}")
+
+          with open(ext_yml_path, "w", encoding="utf-8") as f:
+              f.write(ext_text)
+
+          print("[+] Successfully patched libs.versions.toml, Constants.java, and extension.yml")
+          PYEOF
+
+          echo "=== Patch Diff ==="
+          git diff
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: temurin
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Geyser Extension Shadow JAR
+        env:
+          BUILD_NUMBER: ${{ steps.sync_upstream.outputs.upstream_build }}
+        run: ./gradlew :bootstrap-geyser:shadowJar --no-daemon
+
+      - name: Verify Extension JAR & Generate Release Metadata
+        id: verify_jar
+        env:
+          UPSTREAM_BUILD: ${{ steps.sync_upstream.outputs.upstream_build }}
+          UPSTREAM_COMMIT: ${{ steps.sync_upstream.outputs.upstream_commit }}
+          RELEASE_TAG: ${{ steps.sync_upstream.outputs.release_tag }}
+          CODEC_CLASS: ${{ github.event.inputs.codec_class }}
+          PROTOCOL_CODEC_VERSION: ${{ github.event.inputs.protocol_codec_version }}
+          NETWORK_VERSION: ${{ github.event.inputs.network_version }}
+          GEYSER_VERSION: ${{ github.event.inputs.geyser_version }}
+          TARGET_BE_VERSION: ${{ github.event.inputs.target_be_version }}
+          TARGET_PROTOCOL: ${{ github.event.inputs.target_protocol }}
+        run: |
+          python3 - << 'PYEOF'
+          import hashlib
+          import json
+          import os
+          import sys
+          import zipfile
+
+          jar_path = "bootstrap/geyser/build/libs/MCXboxBroadcastExtension.jar"
+          if not os.path.exists(jar_path):
+              print(f"ERROR: Built jar missing at {jar_path}", file=sys.stderr)
+              sys.exit(1)
+
+          if not zipfile.is_zipfile(jar_path):
+              print("ERROR: Built jar is not a valid ZIP archive", file=sys.stderr)
+              sys.exit(1)
+
+          with zipfile.ZipFile(jar_path, "r") as zf:
+              names = zf.namelist()
+              if "extension.yml" not in names:
+                  print("ERROR: extension.yml missing inside MCXboxBroadcastExtension.jar", file=sys.stderr)
+                  sys.exit(1)
+              ext_yml = zf.read("extension.yml").decode("utf-8", errors="replace")
+              print("=== extension.yml ===")
+              print(ext_yml)
+
+          sha256 = hashlib.sha256()
+          with open(jar_path, "rb") as f:
+              for chunk in iter(lambda: f.read(65536), b""):
+                  sha256.update(chunk)
+          digest = sha256.hexdigest()
+
+          meta = {
+              "upstream_repo": "MCXboxBroadcast/Broadcaster",
+              "upstream_build": os.environ["UPSTREAM_BUILD"],
+              "upstream_commit": os.environ["UPSTREAM_COMMIT"],
+              "codec_class": os.environ["CODEC_CLASS"],
+              "protocol_codec_version": os.environ["PROTOCOL_CODEC_VERSION"],
+              "network_version": os.environ["NETWORK_VERSION"],
+              "geyser_version": os.environ["GEYSER_VERSION"],
+              "target_be_version": os.environ["TARGET_BE_VERSION"],
+              "target_protocol": int(os.environ["TARGET_PROTOCOL"]),
+              "release_tag": os.environ["RELEASE_TAG"],
+              "jar_filename": "MCXboxBroadcastExtension.jar",
+              "sha256": digest,
+          }
+          with open("release-metadata.json", "w", encoding="utf-8") as f:
+              json.dump(meta, f, indent=2)
+              f.write("\n")
+
+          print(f"[+] Verified {jar_path} (SHA-256: {digest})")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"sha256={digest}\n")
+          PYEOF
+
+      - name: Upload Built Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MCXboxBroadcastExtension-${{ steps.sync_upstream.outputs.release_tag }}
+          path: |
+            bootstrap/geyser/build/libs/MCXboxBroadcastExtension.jar
+            release-metadata.json
+          if-no-files-found: error
+
+      - name: Publish Fork Release
+        if: ${{ github.event.inputs.dry_run != 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.sync_upstream.outputs.release_tag }}
+          TRACK_BRANCH: ${{ steps.sync_upstream.outputs.track_branch }}
+          UPSTREAM_BUILD: ${{ steps.sync_upstream.outputs.upstream_build }}
+          UPSTREAM_COMMIT: ${{ steps.sync_upstream.outputs.upstream_commit }}
+          TARGET_BE_VERSION: ${{ github.event.inputs.target_be_version }}
+          TARGET_PROTOCOL: ${{ github.event.inputs.target_protocol }}
+          CODEC_CLASS: ${{ github.event.inputs.codec_class }}
+          SHA256: ${{ steps.verify_jar.outputs.sha256 }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          if ! git diff --quiet; then
+            git add gradle/libs.versions.toml core/src/main/java/com/rtm516/mcxboxbroadcast/core/Constants.java bootstrap/geyser/src/main/resource-templates/extension.yml
+            git commit -m "chore(be): bump Bedrock protocol to ${TARGET_PROTOCOL} (BE ${TARGET_BE_VERSION}, ${CODEC_CLASS})"
+          fi
+
+          git push --force origin "HEAD:refs/heads/${TRACK_BRANCH}"
+
+          cat << EOF > release_notes.md
+          Automated Bedrock Edition compatibility fork build tracking upstream \`MCXboxBroadcast/Broadcaster\`.
+
+          - **Upstream Base**: Build #${UPSTREAM_BUILD} (\`${UPSTREAM_COMMIT}\`)
+          - **Target Bedrock Edition**: \`${TARGET_BE_VERSION}\` (Protocol \`${TARGET_PROTOCOL}\`, Codec \`${CODEC_CLASS}\`)
+          - **Artifact**: \`MCXboxBroadcastExtension.jar\`
+          - **SHA-256**: \`${SHA256}\`
+          EOF
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release edit "${RELEASE_TAG}" \
+              --title "Fork Build #${UPSTREAM_BUILD} (BE ${TARGET_BE_VERSION} / proto ${TARGET_PROTOCOL})" \
+              --notes-file release_notes.md \
+              --target "${TRACK_BRANCH}"
+            gh release upload "${RELEASE_TAG}" \
+              bootstrap/geyser/build/libs/MCXboxBroadcastExtension.jar \
+              release-metadata.json \
+              --clobber
+          else
+            gh release create "${RELEASE_TAG}" \
+              bootstrap/geyser/build/libs/MCXboxBroadcastExtension.jar \
+              release-metadata.json \
+              --title "Fork Build #${UPSTREAM_BUILD} (BE ${TARGET_BE_VERSION} / proto ${TARGET_PROTOCOL})" \
+              --notes-file release_notes.md \
+              --target "${TRACK_BRANCH}"
+          fi
